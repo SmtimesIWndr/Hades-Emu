@@ -1,4 +1,6 @@
 /target
+/python/target
+/python/hades/*.pyd
 **/*.rs.bk
 *.pdb
 

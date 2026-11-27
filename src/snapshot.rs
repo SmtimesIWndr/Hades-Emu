@@ -1,6 +1,7 @@
 use crate::cpu::cpu;
 use crate::memory::{PAGE, RegionImage};
 use crate::runtime::xstate;
+use crate::runtime::state::{CS_ENTRIES, CS_ENTRY_SHIFT};
 use crate::{Emu, EmuError};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,6 +15,15 @@ pub struct Context {
     gs_base: u64,
     seg: [u64; 6],
     xsave: Box<[u8]>,
+    frames: Vec<Frame>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Frame {
+    pub call_site: u64,
+    pub return_address: u64,
+    pub target: u64,
+    pub rsp: u64,
 }
 
 pub struct Snapshot {
@@ -40,8 +50,10 @@ impl Emu {
     pub fn context_save(&mut self) -> Context {
         let size = cpu().xsave_size;
         let xsave = xstate::sync(self).a[..size].into();
+        let mut frames = self.call_stack();
+        frames.reverse();
         let st = self.st();
-        Context { gpr: st.gpr, rip: st.rip, rflags: st.rflags, fs_base: st.fs_base, gs_base: st.gs_base, seg: st.seg, xsave }
+        Context { gpr: st.gpr, rip: st.rip, rflags: st.rflags, fs_base: st.fs_base, gs_base: st.gs_base, seg: st.seg, xsave, frames }
     }
 
     pub fn context_restore(&mut self, c: &Context) {
@@ -54,6 +66,44 @@ impl Emu {
         st.seg = c.seg;
         st.ext_light = 0;
         st.xsave.0[..c.xsave.len()].copy_from_slice(&c.xsave);
+        if let Some(buf) = self.call_stack.as_mut() {
+            for (k, f) in c.frames.iter().enumerate() {
+                buf[4 * k..4 * k + 4].copy_from_slice(&[f.call_site, f.return_address, f.target, f.rsp]);
+            }
+            let st = self.st_mut();
+            st.cs_depth = c.frames.len() as u64;
+            st.cs_top = c.frames.len() as u64 & (CS_ENTRIES - 1);
+        }
+    }
+
+    pub fn set_call_stack(&mut self, enabled: bool) {
+        if enabled == self.call_stack.is_some() {
+            return;
+        }
+        self.call_stack = enabled.then(|| vec![0u64; (CS_ENTRIES << (CS_ENTRY_SHIFT - 3)) as usize].into_boxed_slice());
+        let ptr = self.call_stack.as_mut().map_or(0, |b| b.as_mut_ptr() as u64);
+        let st = self.st_mut();
+        st.cs_ptr = ptr;
+        st.cs_top = 0;
+        st.cs_depth = 0;
+        self.request_flush();
+    }
+
+    pub fn call_stack_reset(&mut self) {
+        let st = self.st_mut();
+        st.cs_top = 0;
+        st.cs_depth = 0;
+    }
+
+    pub fn call_stack(&self) -> Vec<Frame> {
+        let Some(buf) = self.call_stack.as_ref() else { return Vec::new() };
+        let st = self.st();
+        (0..st.cs_depth)
+            .map(|k| {
+                let i = (st.cs_top.wrapping_sub(k + 1) & (CS_ENTRIES - 1)) as usize * 4;
+                Frame { call_site: buf[i], return_address: buf[i + 1], target: buf[i + 2], rsp: buf[i + 3] }
+            })
+            .collect()
     }
 
     pub fn snapshot(&mut self) -> Snapshot {

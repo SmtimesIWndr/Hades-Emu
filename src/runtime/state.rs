@@ -79,6 +79,13 @@ pub struct CpuState {
     pub host_fcw: u64,
     pub ext_light: u64,
     pub seg: [u64; 6],
+    pub ind_src: u64,
+    pub cs_ptr: u64,
+    pub cs_top: u64,
+    pub cs_depth: u64,
+    pub cs_site: u64,
+    pub cs_ret: u64,
+    pub cs_target: u64,
     pub xsave: XsaveArea,
 }
 
@@ -108,7 +115,16 @@ pub const OFF_DISPATCH: usize = offset_of!(CpuState, dispatch_fn);
 pub const OFF_HOST_MXCSR: usize = offset_of!(CpuState, host_mxcsr);
 pub const OFF_HOST_FCW: usize = offset_of!(CpuState, host_fcw);
 pub const OFF_EXT_LIGHT: usize = offset_of!(CpuState, ext_light);
+pub const OFF_IND_SRC: usize = offset_of!(CpuState, ind_src);
 pub const OFF_XSAVE: usize = offset_of!(CpuState, xsave);
+pub const OFF_CS_PTR: usize = offset_of!(CpuState, cs_ptr);
+pub const OFF_CS_TOP: usize = offset_of!(CpuState, cs_top);
+pub const OFF_CS_DEPTH: usize = offset_of!(CpuState, cs_depth);
+pub const OFF_CS_SITE: usize = offset_of!(CpuState, cs_site);
+pub const OFF_CS_RET: usize = offset_of!(CpuState, cs_ret);
+pub const OFF_CS_TARGET: usize = offset_of!(CpuState, cs_target);
+pub const CS_ENTRIES: u64 = 1 << 16;
+pub const CS_ENTRY_SHIFT: u32 = 5;
 
 pub const TMP_SLOT: usize = 4;
 

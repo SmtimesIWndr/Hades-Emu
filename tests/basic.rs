@@ -1293,3 +1293,183 @@ fn snapshot_restore_from_hook_rewinds_running_guest() {
     assert_eq!(h.reg_read(Reg::RSI), 1);
     assert_eq!(h.reg_read(Reg::RCX), 1);
 }
+
+
+fn stack_at(h: &mut Hades, probe: u64, code_len: u64) -> Vec<Frame> {
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let s2 = seen.clone();
+    h.add_code_hook(probe, probe, move |e, _, _| *s2.borrow_mut() = e.call_stack());
+    h.emu_start(CODE, CODE + code_len, None, 0).unwrap();
+    seen.take()
+}
+
+#[test]
+fn call_stack_tracks_direct_and_indirect_calls() {
+    let code = assemble(|a| {
+        let mut f1 = a.create_label();
+        let mut f2 = a.create_label();
+        let mut done = a.create_label();
+        a.call(f1)?;
+        a.jmp(done)?;
+        a.set_label(&mut f1)?;
+        a.lea(rax, ptr(f2))?;
+        a.call(rax)?;
+        a.ret()?;
+        a.set_label(&mut f2)?;
+        a.nop()?;
+        a.ret()?;
+        a.set_label(&mut done)?;
+        Ok(())
+    });
+    let call1 = find(&code, iced_x86::Mnemonic::Call, 0);
+    let call2 = find(&code, iced_x86::Mnemonic::Call, 1);
+    let f1 = find(&code, iced_x86::Mnemonic::Lea, 0);
+    let f2 = find(&code, iced_x86::Mnemonic::Nop, 0);
+    let mut h = setup(&code);
+    h.set_call_stack(true);
+    let sp0 = h.reg_read(Reg::RSP);
+    let frames = stack_at(&mut h, f2, code.len() as u64);
+    assert_eq!(
+        frames,
+        vec![
+            Frame { call_site: call2, return_address: call2 + 2, target: f2, rsp: sp0 - 16 },
+            Frame { call_site: call1, return_address: call1 + 5, target: f1, rsp: sp0 - 8 },
+        ]
+    );
+    assert!(h.call_stack().is_empty());
+
+    let mut h = setup(&code);
+    assert!(stack_at(&mut h, f2, code.len() as u64).is_empty());
+}
+
+#[test]
+fn call_stack_survives_push_ret_jumps_and_stack_resets() {
+    let code = assemble(|a| {
+        let mut f = a.create_label();
+        let mut g = a.create_label();
+        let mut after = a.create_label();
+        let mut done = a.create_label();
+        a.mov(rbx, rsp)?;
+        a.call(f)?;
+        a.jmp(done)?;
+        a.set_label(&mut f)?;
+        a.lea(rax, ptr(after))?;
+        a.push(rax)?;
+        a.ret()?;
+        a.set_label(&mut after)?;
+        a.nop()?;
+        a.call(g)?;
+        a.set_label(&mut g)?;
+        a.mov(rsp, rbx)?;
+        a.lea(rax, ptr(done))?;
+        a.push(rax)?;
+        a.ret()?;
+        a.set_label(&mut done)?;
+        a.nop()?;
+        Ok(())
+    });
+    let call1 = find(&code, iced_x86::Mnemonic::Call, 0);
+    let after = find(&code, iced_x86::Mnemonic::Nop, 0);
+    let done = find(&code, iced_x86::Mnemonic::Nop, 1);
+    let mut h = setup(&code);
+    h.set_call_stack(true);
+    let frames = stack_at(&mut h, after, code.len() as u64);
+    assert_eq!(frames.iter().map(|f| f.call_site).collect::<Vec<_>>(), vec![call1]);
+
+    let mut h = setup(&code);
+    h.set_call_stack(true);
+    assert!(stack_at(&mut h, done, code.len() as u64).is_empty());
+}
+
+#[test]
+fn call_stack_is_part_of_context() {
+    let code = assemble(|a| {
+        let mut f = a.create_label();
+        a.call(f)?;
+        a.nop()?;
+        a.set_label(&mut f)?;
+        a.int3()?;
+        Ok(())
+    });
+    let mut h = setup(&code);
+    h.set_call_stack(true);
+    let r = h.emu_start(CODE, CODE + code.len() as u64, None, 0);
+    assert!(matches!(r, Err(EmuError::Interrupt { intno: 3, .. })));
+    let ctx = h.context_save();
+    let frames = h.call_stack();
+    assert_eq!(frames.len(), 1);
+    h.set_call_stack(false);
+    h.set_call_stack(true);
+    assert!(h.call_stack().is_empty());
+    h.context_restore(&ctx);
+    assert_eq!(h.call_stack(), frames);
+}
+
+
+#[test]
+fn call_stack_drops_frames_left_by_emulated_returns() {
+    let code = assemble(|a| {
+        let mut f = a.create_label();
+        let mut g = a.create_label();
+        let mut done = a.create_label();
+        a.call(f)?;
+        a.jmp(done)?;
+        a.set_label(&mut f)?;
+        a.call(g)?;
+        a.call(g)?;
+        a.ret()?;
+        a.set_label(&mut g)?;
+        a.int3()?;
+        a.set_label(&mut done)?;
+        a.nop()?;
+        Ok(())
+    });
+    let outer = find(&code, iced_x86::Mnemonic::Call, 0);
+    let second = find(&code, iced_x86::Mnemonic::Call, 2);
+    let g = find(&code, iced_x86::Mnemonic::Int3, 0);
+    let mut h = setup(&code);
+    h.set_call_stack(true);
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let s2 = seen.clone();
+    h.add_code_hook(g, g, move |e, _, _| {
+        s2.borrow_mut().push(e.call_stack().iter().map(|f| f.call_site).collect::<Vec<_>>());
+        let top = e.reg_read(Reg::RSP);
+        let mut ret = [0u8; 8];
+        e.mem_read(top, &mut ret).unwrap();
+        e.reg_write(Reg::RSP, top + 8);
+        e.reg_write(Reg::RIP, u64::from_le_bytes(ret));
+    });
+    h.emu_start(CODE, CODE + code.len() as u64, None, 0).unwrap();
+    assert_eq!(seen.borrow()[1], vec![second, outer]);
+}
+
+
+#[test]
+fn indirect_branch_to_non_canonical_address_raises_gp_at_the_branch() {
+    let code = assemble(|a| {
+        let mut f = a.create_label();
+        let mut over = a.create_label();
+        a.mov(rsi, rsp)?;
+        a.call(f)?;
+        a.jmp(over)?;
+        a.set_label(&mut f)?;
+        a.mov(byte_ptr(rsp + 7), 0xF5)?;
+        a.ret()?;
+        a.set_label(&mut over)?;
+        Ok(())
+    });
+    let ret = find(&code, iced_x86::Mnemonic::Ret, 0);
+    let (h, e) = run_err(&code);
+    assert_eq!(e, exc(EXC_GENERAL_PROTECTION, ret));
+    assert_eq!(h.reg_read(Reg::RIP), ret);
+    assert_eq!(h.reg_read(Reg::RSP), h.reg_read(Reg::RSI) - 8);
+
+    for (bytes, undo) in [(vec![0xFF, 0xE0], 0u64), (vec![0xFF, 0xD0], 0)] {
+        let mut code = vec![0x48, 0x89, 0xE6, 0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0x80];
+        code.extend(&bytes);
+        let at = CODE + 13;
+        let (h, e) = run_err(&code);
+        assert_eq!(e, exc(EXC_GENERAL_PROTECTION, at), "{bytes:x?}");
+        assert_eq!(h.reg_read(Reg::RSP), h.reg_read(Reg::RSI) - undo);
+    }
+}

@@ -51,6 +51,7 @@ impl Emu {
             panic: None,
             snap: None,
             layout_gen: 0,
+            call_stack: None,
         });
         let emu_ptr = &mut *emu as *mut Emu as u64;
         let (tlb, jc) = (emu.jit.tlb, emu.jit.jc);
@@ -358,6 +359,7 @@ impl Emu {
                 mem_read_hooks: mem_r,
                 mem_write_hooks: mem_w,
                 insn_hooks: self.insn_hook_mask(),
+                call_stack: self.call_stack.is_some(),
             };
             match self.jit.translate(&self.mem, rip, &cfg) {
                 Ok(id) => {
@@ -505,6 +507,14 @@ impl Emu {
             }
             if self.panic.is_some() {
                 return Ok(());
+            }
+            if matches!(self.st().exit_reason, EXIT_INDIRECT | EXIT_STOP) && !interp_seg::canonical(self.st().rip) {
+                let (rip, undo) = self.jit.branches[self.st().ind_src as usize];
+                let st = self.st_mut();
+                st.gpr[4] = st.gpr[4].wrapping_add(undo);
+                st.rip = rip;
+                st.exit_reason = EXIT_EXCEPTION;
+                st.exit_aux = crate::EXC_GENERAL_PROTECTION as u64;
             }
             let st = self.st();
             let reason = st.exit_reason;

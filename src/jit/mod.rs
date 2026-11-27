@@ -50,6 +50,9 @@ pub struct Globals {
     pub tramp: u64,
     pub indirect: u64,
     pub ind_clean: u64,
+    pub cs_push: u64,
+    pub cs_push_ind: u64,
+    pub cs_pop: u64,
 }
 
 pub enum TxError {
@@ -72,6 +75,7 @@ pub struct TxCfg<'a> {
     pub mem_read_hooks: bool,
     pub mem_write_hooks: bool,
     pub insn_hooks: u8,
+    pub call_stack: bool,
 }
 
 pub struct Jit {
@@ -88,6 +92,7 @@ pub struct Jit {
     pub by_host: BTreeMap<u64, u32>,
     pub pages: HashMap<u64, Vec<u32>>,
     pub interp: Vec<Instruction>,
+    pub branches: Vec<(u64, u64)>,
 }
 
 impl Jit {
@@ -106,6 +111,7 @@ impl Jit {
             by_host: BTreeMap::new(),
             pages: HashMap::new(),
             interp: Vec::new(),
+            branches: Vec::new(),
         }
     }
 
@@ -120,6 +126,7 @@ impl Jit {
         self.by_host.clear();
         self.pages.clear();
         self.interp.clear();
+        self.branches.clear();
         self.code_pos = self.code_start;
         self.jc_clear();
     }

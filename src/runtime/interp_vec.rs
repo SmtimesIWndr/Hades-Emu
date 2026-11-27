@@ -72,7 +72,10 @@ pub(super) fn xsave(emu: &mut Emu, i: &Instruction) -> R {
     }
     let rfbm = rfbm(emu);
     let x = sync(emu);
-    let xinuse = x.bv() & MANAGED;
+    let mut xinuse = x.bv() & MANAGED;
+    if compact && u32::from_le_bytes(x.a[MXCSR..MXCSR + 4].try_into().unwrap()) != 0x1F80 {
+        xinuse |= 2;
+    }
     let img = x.a.to_vec();
     let mut writes: Vec<(usize, Vec<u8>)> = Vec::new();
     let saved = |k: usize| rfbm >> k & 1 != 0 && (!compact || xinuse >> k & 1 != 0);
@@ -85,7 +88,7 @@ pub(super) fn xsave(emu: &mut Emu, i: &Instruction) -> R {
             writes.push((LEGACY_ST, vec![0; LEGACY_XMM - LEGACY_ST]));
         }
     }
-    if rfbm & 6 != 0 {
+    if (compact && saved(1)) || (!compact && rfbm & 6 != 0) {
         writes.push((MXCSR, img[MXCSR..MXCSR + 8].to_vec()));
     }
     if saved(1) {
@@ -105,7 +108,7 @@ pub(super) fn xsave(emu: &mut Emu, i: &Instruction) -> R {
     }
     let mm = Mem::new(emu);
     let header = if compact {
-        let mut h = vec![0u8; 64];
+        let mut h = vec![0u8; 16];
         h[0..8].copy_from_slice(&(xinuse & rfbm).to_le_bytes());
         h[8..16].copy_from_slice(&(rfbm | 1 << 63).to_le_bytes());
         h
@@ -151,7 +154,7 @@ pub(super) fn xrstor(emu: &mut Emu, i: &Instruction) -> R {
         x87 = Some((x87_format(&head, w64), regs));
     }
     let mut mxcsr = None;
-    if rfbm & 6 != 0 {
+    if (compact && rfbm & 2 != 0) || (!compact && rfbm & 6 != 0) {
         let v = if !compact || bv & 2 != 0 { mm.read(emu, a + MXCSR as u64, 4, ACC_R)? as u32 } else { 0x1F80 };
         if v & !c.mxcsr_mask != 0 {
             return Err(gp());

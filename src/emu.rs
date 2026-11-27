@@ -61,6 +61,7 @@ pub struct Emu {
     pub(crate) panic: Option<Box<dyn std::any::Any + Send>>,
     pub(crate) snap: Option<crate::snapshot::Track>,
     pub(crate) layout_gen: u64,
+    pub(crate) call_stack: Option<Box<[u64]>>,
 }
 
 pub struct Hades {

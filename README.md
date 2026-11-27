@@ -78,14 +78,39 @@ The `cpuid`, `rdtsc` and `rdrand` hooks return `Some` to replace the result or `
 
 `context_save()`/`context_restore()` save and restore all registers including vector state. `snapshot()`/`snapshot_restore()` also save memory and mappings. After a snapshot Hades tracks which pages get written, so restoring the latest snapshot only copies those pages back. Taking a snapshot of 64 MiB takes 29 ms, and running plus restoring a loop that dirties 16 pages takes 2.6 µs. Both can be called from hooks.
 
+`set_call_stack(true)` makes Hades keep a call stack while it runs. `call_stack()` returns the frames, innermost first, with the call site, return address, target and RSP of each call. A frame is dropped when a `ret` or a newer `call` uses its stack slot or a lower one, so returns done by hooks, `longjmp` and push+ret jumps keep the stack correct. The call stack is part of the context. With it enabled a call and its return cost about 7.5 ns more, and with it off generated code is unchanged.
+
 Errors are explicit: `EmuError::Memory { access, addr, size, rip }`, `Exception { vector, rip }`, `Interrupt`, `Syscall`, `Unsupported { rip, text }`.
+
+## Python
+
+```
+pip install maturin
+maturin build --release -m python/Cargo.toml
+pip install python/target/wheels/hades-0.1.0-cp313-cp313-win_amd64.whl
+```
+
+```python
+import hades
+
+emu = hades.Hades()
+emu.mem_map(0x140000000, 0x1000, hades.PERM_ALL)
+emu.mem_write(0x140000000, code)
+emu.add_code_hook(lambda e, addr, size: print(hex(addr), size))
+emu.emu_start(0x140000000, 0x140000000 + len(code))
+print(emu.reg_read(hades.REG_RAX))
+```
+
+`hades.Hades` has the same methods and hooks as the Rust API. Errors raise `hades.HadesError`.
+
+Existing Unicorn scripts can switch by importing from `hades.unicorn` and `hades.unicorn.x86_const` instead of `unicorn` and `unicorn.x86_const`. Only `UC_ARCH_X86` with `UC_MODE_64` is supported. `tools/pe_run_unicorn.py` runs unchanged this way and finishes the VMP run in 1.1 s instead of 18 s. A Python code hook costs 136 ns, against 320 ns in Unicorn.
 
 ## Project layout
 
 ```
 src/
   lib.rs              public re-exports
-  snapshot.rs         context and snapshot save/restore
+  snapshot.rs         context, snapshot and call stack
   emu.rs              Hades / Emu API: memory, registers, control
   error.rs            EmuError, MemAccess
   cpu.rs              host CPU features
@@ -109,8 +134,9 @@ src/
     xstate.rs         guest vector registers inside the saved XSAVE area
     veh.rs            host fault -> guest exception
 tests/                integration tests
-examples/             bench (vs Unicorn), difftest (fuzzer), pe_run (Windows PE harness)
+examples/             bench (vs Unicorn), difftest (fuzzer), native_check (system instructions vs the host CPU), pe_run (Windows PE harness)
 tools/                Unicorn counterparts and comparison scripts (Python, needs `unicorn`)
+python/               Python bindings and the Unicorn compatible layer
 ```
 
 ## Design
@@ -126,7 +152,7 @@ tools/                Unicorn counterparts and comparison scripts (Python, needs
 
 ## Verification
 
-- `cargo test`: 45 integration tests covering semantics, hooks, faults, SMC, `until`/count/timeout, TF single stepping, vector-state preservation, system instructions and snapshots.
+- `cargo test`: 50 integration tests covering semantics, hooks, faults, SMC, `until`/count/timeout, TF single stepping, vector-state preservation, system instructions, snapshots and the call stack.
 
 - Differential fuzzing against Unicorn, random programs exercising ALU ops, shifts, mul, `lea` with RSP/R15, high byte registers, `xchg`/`xadd`/`cmpxchg`, `setcc`/`cmovcc`, `bt*`, push/pop (including memory forms), `pushfq`/`popfq`, `lahf`/`sahf`, string ops with `std`, forward `jcc`, `call`/`ret`, RIP relative, FS relative and 32 bit addressing, and SSE. The generator tracks architecturally defined flags so it never compares undefined bits. 26,000 programs matched across three codegen modes
 
@@ -135,6 +161,15 @@ tools/                Unicorn counterparts and comparison scripts (Python, needs
   python tools/difftest.py target/c.jsonl
   python tools/difftrace.py target/c.jsonl <case>   # first diverging instruction
   ```
+
+- Differential fuzzing against the host CPU. The same generator adds AVX2, AVX 512 with masks, gathers and scatters, x87, BMI, `adcx`/`adox`, `movbe`, `cmpxchg16b`, `maskmovdqu`, segment register reads, 16 bit `pushf`/`popf` and `xsave`/`xsavec`/`xrstor`. Each program runs natively and in Hades, and registers, flags and memory (including all vector, opmask and x87 state, stored at the end) must match exactly. 60,000 programs matched across three codegen modes. `reduce` shrinks a failing case to the instructions that still fail.
+
+  ```
+  DIFF_MODE=plain|hooks|count cargo run --release --example difftest -- native 10000 <seed> target/n.jsonl
+  cargo run --release --example difftest -- reduce target/n.jsonl <case>
+  ```
+
+- `native_check` runs system instructions (far transfers, `iret`, segment loads, `sysenter`, CET, TSX, XSAVE faults, gather faults) natively and in Hades and compares the exception and RIP, or the resulting memory.
 
 ## Limitations
 
@@ -145,6 +180,7 @@ tools/                Unicorn counterparts and comparison scripts (Python, needs
 - Behavior that differs between Intel and AMD follows the host CPU.
 - Guest `xsave`/`xrstor` cover x87, SSE, AVX and AVX 512. AMX instructions on hosts with AMX return `EmuError::Unsupported`.
 - x87 FIP/FDP/FOP are host values.
+- `xsave` can report AVX or AVX 512 state as not in use when those registers hold zeros, where the CPU would still report it in use. A Windows context switch does the same on real hardware.
 - Privileged instructions raise `#GP`. TF and AC are never loaded into the host. A `popfq`, 16 bit `popf` or `iret` that sets TF single steps like hardware. The next instruction executes, then `#DB` (vector 1, `EXC_DEBUG`) is raised with RIP after it.
 - When a memory access faults while the guest's arithmetic flags are dead (overwritten before being read), the flag bits in the reported state are unspecified. Resuming is unaffected. `div`/`idiv` always keep precise flags.
 - Hooks added or removed from inside a callback take effect at the next backward branch or indirect jump. `emu_stop()` from a code hook stops before the hooked instruction.

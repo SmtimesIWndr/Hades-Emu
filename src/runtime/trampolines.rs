@@ -227,6 +227,80 @@ pub(super) fn emit_globals(jit: &mut Jit) -> AResult {
         a.jmp_to(g.exit_sync)?;
     }
 
+    let mask = (CS_ENTRIES - 1) as i64;
+    let entry_at = |a: &mut Asm, idx: Register| -> AResult {
+        a.op_ri(Code::Shl_rm64_imm8, idx, CS_ENTRY_SHIFT as i64)?;
+        a.op_rm(Code::Add_r64_rm64, idx, a.st(OFF_CS_PTR))
+    };
+    let save = |a: &mut Asm| -> AResult {
+        a.op0(Code::Pushfq)?;
+        for r in [Register::RAX, Register::RCX, Register::RDX] {
+            a.op_r(Code::Push_r64, r)?;
+        }
+        Ok(())
+    };
+    let restore = |a: &mut Asm| -> AResult {
+        for r in [Register::RDX, Register::RCX, Register::RAX] {
+            a.op_r(Code::Pop_r64, r)?;
+        }
+        a.op0(Code::Popfq)?;
+        a.op0(Code::Retnq)
+    };
+
+    let prune = |a: &mut Asm| -> AResult {
+        a.mov_rm(Register::RAX, a.st(OFF_CS_DEPTH))?;
+        a.mov_rm(Register::RCX, a.st(OFF_CS_TOP))?;
+        let top = a.here();
+        a.op_rr(Code::Test_rm64_r64, Register::RAX, Register::RAX)?;
+        let empty = a.jcc_rel32(0x4)?;
+        a.lea(Register::RDX, mem(Register::RCX, -1))?;
+        a.op_ri(Code::And_rm64_imm32, Register::RDX, mask)?;
+        entry_at(a, Register::RDX)?;
+        a.op_rm(Code::Cmp_r64_rm64, Register::R15, mem(Register::RDX, 24))?;
+        let below = a.jcc_rel32(0x2)?;
+        a.op_r(Code::Dec_rm64, Register::RAX)?;
+        a.lea(Register::RCX, mem(Register::RCX, -1))?;
+        a.op_ri(Code::And_rm64_imm32, Register::RCX, mask)?;
+        a.jmp_to(top)?;
+        patch_rel32(empty, a.here());
+        patch_rel32(below, a.here());
+        a.mov_mr(a.st(OFF_CS_DEPTH), Register::RAX)?;
+        a.mov_mr(a.st(OFF_CS_TOP), Register::RCX)
+    };
+
+    g.cs_push = a.here();
+    save(&mut a)?;
+    prune(&mut a)?;
+    a.mov_rr(Register::RDX, Register::RCX)?;
+    entry_at(&mut a, Register::RDX)?;
+    for (k, off) in [OFF_CS_SITE, OFF_CS_RET, OFF_CS_TARGET].into_iter().enumerate() {
+        a.mov_rm(Register::RCX, a.st(off))?;
+        a.mov_mr(mem(Register::RDX, 8 * k as i64), Register::RCX)?;
+    }
+    a.mov_mr(mem(Register::RDX, 24), Register::R15)?;
+    a.mov_rm(Register::RCX, a.st(OFF_CS_TOP))?;
+    a.op_r(Code::Inc_rm64, Register::RCX)?;
+    a.op_ri(Code::And_rm64_imm32, Register::RCX, mask)?;
+    a.mov_mr(a.st(OFF_CS_TOP), Register::RCX)?;
+    a.op_ri(Code::Cmp_rm64_imm32, Register::RAX, CS_ENTRIES as i64)?;
+    let full = a.jcc_rel32(0x3)?;
+    a.op_r(Code::Inc_rm64, Register::RAX)?;
+    a.mov_mr(a.st(OFF_CS_DEPTH), Register::RAX)?;
+    patch_rel32(full, a.here());
+    restore(&mut a)?;
+
+    g.cs_push_ind = a.here();
+    a.op_r(Code::Push_r64, Register::RCX)?;
+    a.mov_rm(Register::RCX, a.st(OFF_IND_TARGET))?;
+    a.mov_mr(a.st(OFF_CS_TARGET), Register::RCX)?;
+    a.op_r(Code::Pop_r64, Register::RCX)?;
+    a.jmp_to(g.cs_push)?;
+
+    g.cs_pop = a.here();
+    save(&mut a)?;
+    prune(&mut a)?;
+    restore(&mut a)?;
+
     jit.g = g;
     jit.code_start = (a.here() + 63) & !63;
     jit.code_pos = jit.code_start;

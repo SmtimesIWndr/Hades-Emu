@@ -64,6 +64,7 @@ struct Tx<'a> {
     meta: Vec<NativeMeta>,
     starts: Vec<(u64, u64)>,
     interp: &'a mut Vec<Instruction>,
+    branches: &'a mut Vec<(u64, u64)>,
     mem_hooks: bool,
     mem_r: bool,
     mem_w: bool,
@@ -73,6 +74,13 @@ struct Tx<'a> {
 impl Tx<'_> {
     fn r(i: usize) -> Register {
         GPR64[i]
+    }
+
+    fn indirect(&mut self, rip: u64, rsp_undo: u64) -> AResult {
+        let idx = self.branches.len() as u32;
+        self.branches.push((rip, rsp_undo));
+        self.a.mov_mi32(self.a.st(OFF_IND_SRC), idx)?;
+        self.a.jmp_to(self.g.indirect)
     }
 
     fn exit_now(&mut self, reason: u64, rip: u64, aux: u64) -> AResult {
@@ -551,6 +559,18 @@ impl Tx<'_> {
         Ok(())
     }
 
+    fn record_call(&mut self, site: u64, ret: u64, target: Option<u64>) -> AResult {
+        self.a.store_imm64(OFF_CS_SITE, site)?;
+        self.a.store_imm64(OFF_CS_RET, ret)?;
+        match target {
+            Some(t) => {
+                self.a.store_imm64(OFF_CS_TARGET, t)?;
+                self.a.call_to(self.g.cs_push)
+            }
+            None => self.a.call_to(self.g.cs_push_ind),
+        }
+    }
+
     fn emit_stubs(&mut self) -> AResult {
         let stubs = std::mem::take(&mut self.stubs);
         for s in stubs {
@@ -666,6 +686,7 @@ impl Jit {
             meta: Vec::new(),
             starts: Vec::new(),
             interp: &mut self.interp,
+            branches: &mut self.branches,
             mem_hooks: cfg.mem_read_hooks || cfg.mem_write_hooks,
             mem_r: cfg.mem_read_hooks,
             mem_w: cfg.mem_write_hooks,
@@ -752,20 +773,29 @@ impl Jit {
                     }
                     Kind::CallDirect(t) => {
                         tx.push_imm64(next, ip)?;
+                        if cfg.call_stack {
+                            tx.record_call(ip, next, Some(t))?;
+                        }
                         tx.write_hook(8, Resume::Imm(t))?;
                         tx.chain(t, t <= ip)?;
                     }
                     Kind::CallIndirect => {
                         tx.load_target(insn, true)?;
                         tx.push_imm64(next, ip)?;
+                        if cfg.call_stack {
+                            tx.record_call(ip, next, None)?;
+                        }
                         tx.write_hook(8, Resume::IndTarget)?;
-                        tx.a.jmp_to(tx.g.indirect)?;
+                        tx.indirect(ip, 8)?;
                     }
                     Kind::JmpIndirect => {
                         tx.load_target(insn, true)?;
-                        tx.a.jmp_to(tx.g.indirect)?;
+                        tx.indirect(ip, 0)?;
                     }
                     Kind::Ret(imm) => {
+                        if cfg.call_stack {
+                            tx.a.call_to(tx.g.cs_pop)?;
+                        }
                         let top = MemDesc::stack(0);
                         tx.read_hook(top, 8, ip)?;
                         let v = pick(0, false);
@@ -775,7 +805,7 @@ impl Jit {
                         tx.a.mov_mr(tx.a.st(OFF_IND_TARGET), Tx::r(v))?;
                         tx.a.mov_rm(Tx::r(v), tx.a.spill_slot(v))?;
                         tx.adjust_rsp(8 + imm as i64)?;
-                        tx.a.jmp_to(tx.g.indirect)?;
+                        tx.indirect(ip, (-8 - imm as i64) as u64)?;
                     }
                     Kind::Syscall => tx.exit_now(EXIT_SYSCALL, next, 0)?,
                     Kind::Interrupt(n) => tx.exit_now(EXIT_INTERRUPT, next, n as u64)?,
